@@ -1,122 +1,205 @@
 
-import math
 import logging
+import math
+import os
 from pathlib import Path
 
-import requests
-import pandas as pd
 import numpy as np
-
-from flask import Flask, render_template, request, jsonify
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
-
-from sklearn.model_selection import train_test_split
-from sklearn.linear_model import LinearRegression
-from sklearn.tree import DecisionTreeClassifier
+import pandas as pd
+import requests
+from flask import Flask, jsonify, render_template, request
 from sklearn.ensemble import RandomForestRegressor
-
+from sklearn.linear_model import LinearRegression
 from sklearn.metrics import (
+    accuracy_score,
+    f1_score,
     mean_absolute_error,
     mean_squared_error,
-    r2_score,
-    accuracy_score,
     precision_score,
+    r2_score,
     recall_score,
-    f1_score
 )
+from sklearn.model_selection import train_test_split
+from sklearn.tree import DecisionTreeClassifier
 
 
-# --------------------------------------------------
-# APP CONFIGURATION
-# --------------------------------------------------
+# ============================================================
+# 1. APPLICATION CONFIGURATION
+# ============================================================
 
 app = Flask(__name__)
-
-BASE = Path(__file__).resolve().parent
-DATASET = BASE / "datasets" / "sample_weather.csv"
+app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
 
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("AtmosIQ")
+
+BASE_DIR = Path(__file__).resolve().parent
+DATASET_PATH = BASE_DIR / "datasets" / "sample_weather.csv"
+
+# No automatic retries. This prevents long Retry-After sleeps
+# that can cause Gunicorn worker timeouts on Render.
+http = requests.Session()
+http.headers.update({
+    "User-Agent": "AtmosIQ-Weather-Prototype/1.0"
+})
+
+# Connection timeout: 4 seconds
+# Response timeout: 8 seconds
+HTTP_TIMEOUT = (4, 8)
 
 
-# --------------------------------------------------
-# HTTP SESSION WITH AUTOMATIC RETRIES
-# --------------------------------------------------
+# ============================================================
+# 2. COMMON HELPER FUNCTIONS
+# ============================================================
 
-session = requests.Session()
-
-retry_strategy = Retry(
-    total=3,
-    connect=3,
-    read=3,
-    backoff_factor=1,
-    status_forcelist=[429, 500, 502, 503, 504],
-    allowed_methods=["GET"]
-)
-
-adapter = HTTPAdapter(max_retries=retry_strategy)
-
-session.mount("https://", adapter)
-session.mount("http://", adapter)
+def json_error(message, status_code):
+    return jsonify({"error": str(message)}), status_code
 
 
-# --------------------------------------------------
-# HOME PAGE
-# --------------------------------------------------
+def safe_number(value, default=0.0):
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def finite_metric(value, digits=2):
+    try:
+        number = float(value)
+        if math.isfinite(number):
+            return round(number, digits)
+    except (TypeError, ValueError):
+        pass
+
+    return 0.0
+
+
+def load_dataset():
+    if not DATASET_PATH.is_file():
+        raise FileNotFoundError(
+            "datasets/sample_weather.csv was not found."
+        )
+
+    return pd.read_csv(DATASET_PATH)
+
+
+def normalize_weather_columns(frame):
+
+    aliases = {
+        "temperature": [
+            "temperature", "temp",
+            "temperature_c", "temp_c"
+        ],
+        "humidity": [
+            "humidity", "relative_humidity"
+        ],
+        "rainfall": [
+            "rainfall", "rain", "precipitation"
+        ],
+        "wind_speed": [
+            "wind_speed", "windspeed", "wind"
+        ],
+        "pressure": [
+            "pressure",
+            "atmospheric_pressure",
+            "surface_pressure"
+        ]
+    }
+
+    normalized = {
+        str(column).strip().lower().replace(" ", "_"): column
+        for column in frame.columns
+    }
+
+    rename_map = {}
+
+    for standard_name, choices in aliases.items():
+        for choice in choices:
+            if choice in normalized:
+                original_name = normalized[choice]
+
+                if original_name != standard_name:
+                    rename_map[original_name] = standard_name
+
+                break
+
+    return frame.rename(columns=rename_map)
+
+
+# ============================================================
+# 3. HOME PAGE
+# ============================================================
 
 @app.route("/")
 def home():
     return render_template("index.html")
 
 
-# --------------------------------------------------
-# WEATHER API
-# --------------------------------------------------
+# ============================================================
+# 4. HEALTH CHECK
+# ============================================================
 
-@app.route("/api/weather")
+@app.route("/api/health", methods=["GET"])
+def health():
+    return jsonify({
+        "status": "ok",
+        "service": "AtmosIQ"
+    }), 200
+
+
+# ============================================================
+# 5. LIVE WEATHER FORECAST
+# ============================================================
+
+@app.route("/api/weather", methods=["GET"])
 def weather():
 
-    city = request.args.get("city", "").strip()
+    city = request.args.get("city", "", type=str).strip()
 
     if not city:
-        return jsonify({
-            "error": "Please enter a city name."
-        }), 400
+        return json_error("Please enter a city name.", 400)
 
     try:
 
-        # STEP 1: FIND CITY COORDINATES
+        # STEP 1: Find the city coordinates.
 
-        geo_response = session.get(
+        geo_response = http.get(
             "https://geocoding-api.open-meteo.com/v1/search",
             params={
                 "name": city,
                 "count": 1,
                 "language": "en",
-                "format": "json",
-                "countryCode": "IN"
+                "format": "json"
             },
-            timeout=(10, 25)
+            timeout=HTTP_TIMEOUT
         )
 
         geo_response.raise_for_status()
 
-        places = geo_response.json().get("results", [])
+        geo_data = geo_response.json()
+        places = geo_data.get("results") or []
 
         if not places:
-            return jsonify({
-                "error": f"No location found for '{city}'."
-            }), 404
+            return json_error(
+                f"No location found for '{city}'.",
+                404
+            )
 
         place = places[0]
 
-        latitude = place["latitude"]
-        longitude = place["longitude"]
+        latitude = place.get("latitude")
+        longitude = place.get("longitude")
 
+        if latitude is None or longitude is None:
+            return json_error(
+                "The location service returned incomplete information.",
+                502
+            )
 
-        # STEP 2: GET WEATHER FORECAST
+        # STEP 2: Get current weather and seven-day forecast.
 
-        forecast_response = session.get(
+        forecast_response = http.get(
             "https://api.open-meteo.com/v1/forecast",
             params={
                 "latitude": latitude,
@@ -147,29 +230,33 @@ def weather():
                 "timezone": "auto",
                 "forecast_days": 7
             },
-            timeout=(10, 30)
+            timeout=HTTP_TIMEOUT
         )
 
         forecast_response.raise_for_status()
 
         data = forecast_response.json()
 
-        current = data.get("current", {})
-        daily = data.get("daily", {})
+        current = data.get("current") or {}
+        daily = data.get("daily") or {}
 
+        if not current or not daily:
+            return json_error(
+                "The weather service returned incomplete forecast data.",
+                502
+            )
 
-        # STEP 3: GENERATE WEATHER ALERTS
+        # STEP 3: Generate prototype alerts.
 
         alerts = []
 
-        temperature = current.get("temperature_2m") or 0
-        wind_speed = current.get("wind_speed_10m") or 0
+        temperature = safe_number(
+            current.get("temperature_2m")
+        )
 
-        rain_probabilities = [
-            value for value in
-            (daily.get("precipitation_probability_max") or [])
-            if value is not None
-        ]
+        wind_speed = safe_number(
+            current.get("wind_speed_10m")
+        )
 
         if temperature >= 38:
             alerts.append({
@@ -191,7 +278,16 @@ def weather():
                 )
             })
 
-        if rain_probabilities and max(rain_probabilities) >= 70:
+        rain_probabilities = (
+            daily.get("precipitation_probability_max") or [0]
+        )
+
+        valid_probabilities = [
+            safe_number(value)
+            for value in rain_probabilities
+        ]
+
+        if max(valid_probabilities or [0]) >= 70:
             alerts.append({
                 "level": "info",
                 "title": "Rain likely",
@@ -211,13 +307,12 @@ def weather():
                 )
             })
 
-
-        # STEP 4: SEND WEATHER DATA TO FRONTEND
+        # STEP 4: Return weather information to the frontend.
 
         return jsonify({
 
             "location": {
-                "name": place.get("name", ""),
+                "name": place.get("name", city),
                 "admin": place.get("admin1", ""),
                 "country": place.get("country", ""),
                 "timezone": data.get("timezone", "")
@@ -236,114 +331,88 @@ def weather():
                 "experimental machine-learning outputs."
             )
 
-        })
+        }), 200
 
-    except requests.RequestException:
+    except requests.Timeout:
 
-        app.logger.exception(
-            "Open-Meteo API connection failed"
+        logger.warning(
+            "Open-Meteo request timed out for city: %s",
+            city
         )
 
-        return jsonify({
-            "error": (
-                "Could not reach the weather service. "
-                "Please try again."
+        return json_error(
+            "The weather service took too long to respond. "
+            "Please try again in a moment.",
+            504
+        )
+
+    except requests.HTTPError as exc:
+
+        upstream_status = (
+            exc.response.status_code
+            if exc.response is not None
+            else None
+        )
+
+        logger.warning(
+            "Open-Meteo returned HTTP %s for city %s",
+            upstream_status,
+            city
+        )
+
+        if upstream_status == 429:
+            return json_error(
+                "The weather service is temporarily receiving "
+                "too many requests. Please try again shortly.",
+                503
             )
-        }), 502
 
-    except (KeyError, ValueError, TypeError):
-
-        app.logger.exception(
-            "Unexpected weather API response"
+        return json_error(
+            "The weather provider is temporarily unavailable. "
+            "Please try again later.",
+            502
         )
 
-        return jsonify({
-            "error": (
-                "The weather service returned an unexpected "
-                "response. Please try another city."
-            )
-        }), 502
+    except requests.RequestException as exc:
 
-
-# --------------------------------------------------
-# LOAD SAMPLE DATASET
-# --------------------------------------------------
-
-def load_dataset():
-
-    if not DATASET.exists():
-        raise FileNotFoundError(
-            f"Dataset not found: {DATASET}"
+        logger.warning(
+            "Open-Meteo connection error for %s: %s",
+            city,
+            exc
         )
 
-    return pd.read_csv(DATASET)
+        return json_error(
+            "Could not connect to the weather service. "
+            "Please try again later.",
+            502
+        )
+
+    except (ValueError, TypeError, KeyError) as exc:
+
+        logger.exception(
+            "Unexpected Open-Meteo response for city %s: %s",
+            city,
+            exc
+        )
+
+        return json_error(
+            "The weather service returned an unexpected response.",
+            502
+        )
+
+    except Exception:
+
+        logger.exception("Unexpected error in /api/weather")
+
+        return json_error(
+            "An unexpected server error occurred while loading weather.",
+            500
+        )
 
 
-# --------------------------------------------------
-# DATASET COLUMN NORMALIZATION
-# --------------------------------------------------
-
-def normalize_dataset(df):
-
-    aliases = {
-
-        "temperature": [
-            "temperature",
-            "temp",
-            "temperature_c",
-            "temp_c"
-        ],
-
-        "humidity": [
-            "humidity",
-            "relative_humidity"
-        ],
-
-        "rainfall": [
-            "rainfall",
-            "rain",
-            "precipitation"
-        ],
-
-        "wind_speed": [
-            "wind_speed",
-            "windspeed",
-            "wind"
-        ],
-
-        "pressure": [
-            "pressure",
-            "atmospheric_pressure",
-            "surface_pressure"
-        ],
-
-        "month": [
-            "month"
-        ]
-    }
-
-    lower_map = {
-        str(column).lower().strip(): column
-        for column in df.columns
-    }
-
-    rename = {}
-
-    for standard, choices in aliases.items():
-
-        for choice in choices:
-
-            if choice in lower_map:
-
-                rename[lower_map[choice]] = standard
-                break
-
-    return df.rename(columns=rename)
-
-
-# --------------------------------------------------
-# CSV DATA ANALYSIS API
-# --------------------------------------------------
+# ============================================================
+# 6. DATA ANALYSIS
+# ============================================================
 
 @app.route("/api/analysis", methods=["GET", "POST"])
 def analysis():
@@ -352,119 +421,130 @@ def analysis():
 
         if request.method == "POST":
 
-            if (
-                "file" not in request.files
-                or request.files["file"].filename == ""
-            ):
+            uploaded_file = request.files.get("file")
 
-                return jsonify({
-                    "error": "Choose a CSV file first."
-                }), 400
+            if uploaded_file is None or not uploaded_file.filename:
+                return json_error(
+                    "Choose a CSV file first.",
+                    400
+                )
 
-            df = pd.read_csv(request.files["file"])
+            if not uploaded_file.filename.lower().endswith(".csv"):
+                return json_error(
+                    "Please upload a .csv file.",
+                    400
+                )
 
+            frame = pd.read_csv(uploaded_file)
             source = "User-uploaded CSV"
 
         else:
 
-            df = load_dataset()
-
+            frame = load_dataset()
             source = "Bundled sample dataset (SIMULATED)"
 
+        if frame.empty:
+            return json_error(
+                "The CSV file does not contain any data rows.",
+                400
+            )
 
-        df = normalize_dataset(df)
+        frame = normalize_weather_columns(frame)
 
-        required = [
+        required_columns = [
             "temperature",
             "humidity",
             "rainfall",
             "wind_speed"
         ]
 
-        missing = [
-            column for column in required
-            if column not in df.columns
+        missing_columns = [
+            column
+            for column in required_columns
+            if column not in frame.columns
         ]
 
-        if missing:
+        if missing_columns:
+            return json_error(
+                "CSV is missing required columns: "
+                + ", ".join(missing_columns)
+                + ". Expected temperature, humidity, rainfall, "
+                  "wind_speed; pressure is optional.",
+                400
+            )
 
-            return jsonify({
-                "error": (
-                    "CSV is missing required columns: "
-                    + ", ".join(missing)
-                    + ". Expected temperature, humidity, "
-                    "rainfall, wind_speed; pressure is optional."
-                )
-            }), 400
+        numeric_columns = required_columns.copy()
 
-
-        numeric_columns = required.copy()
-
-        if "pressure" in df.columns:
+        if "pressure" in frame.columns:
             numeric_columns.append("pressure")
 
         for column in numeric_columns:
-
-            df[column] = pd.to_numeric(
-                df[column],
+            frame[column] = pd.to_numeric(
+                frame[column],
                 errors="coerce"
             )
 
-        df = df.dropna(subset=required)
+        frame = frame.replace(
+            [np.inf, -np.inf],
+            np.nan
+        )
 
-        if len(df) < 3:
+        frame = frame.dropna(
+            subset=required_columns
+        )
 
-            return jsonify({
-                "error": "Please provide at least 3 valid data rows."
-            }), 400
+        if len(frame) < 3:
+            return json_error(
+                "Please provide at least 3 valid data rows.",
+                400
+            )
 
-
-        # STATISTICS
+        # Statistical calculations.
 
         stats = {}
 
         for column in numeric_columns:
 
+            valid_values = frame[column].dropna()
+
+            if valid_values.empty:
+                continue
+
             stats[column] = {
-
-                "mean": round(
-                    float(df[column].mean()), 2
-                ),
-
-                "min": round(
-                    float(df[column].min()), 2
-                ),
-
-                "max": round(
-                    float(df[column].max()), 2
-                )
-
+                "mean": finite_metric(valid_values.mean()),
+                "min": finite_metric(valid_values.min()),
+                "max": finite_metric(valid_values.max())
             }
 
-
-        # CORRELATION
+        # Correlation analysis.
 
         correlation_columns = [
-            column for column in numeric_columns
-            if column in df.columns
+            column
+            for column in numeric_columns
+            if column in frame.columns
         ]
 
         correlation = (
-            df[correlation_columns]
+            frame[correlation_columns]
             .corr()
-            .round(2)
+            .replace([np.inf, -np.inf], np.nan)
             .fillna(0)
+            .round(2)
             .to_dict()
         )
 
-
-        # ANOMALY DETECTION
+        # Anomaly detection.
 
         anomalies = []
 
         for column in numeric_columns:
 
-            standard_deviation = df[column].std()
+            values = frame[column].dropna()
+
+            if len(values) < 2:
+                continue
+
+            standard_deviation = values.std()
 
             if (
                 pd.notna(standard_deviation)
@@ -472,32 +552,36 @@ def analysis():
             ):
 
                 z_scores = (
-                    (df[column] - df[column].mean())
+                    (values - values.mean())
                     / standard_deviation
                 ).abs()
 
-                count = int(
+                anomaly_count = int(
                     (z_scores > 2).sum()
                 )
 
-                if count:
+                if anomaly_count:
 
                     anomalies.append({
-
-                        "parameter": column.replace(
-                            "_", " "
-                        ).title(),
-
-                        "count": count
-
+                        "parameter": (
+                            column.replace("_", " ").title()
+                        ),
+                        "count": anomaly_count
                     })
 
+        preview = frame.head(8).copy()
+
+        preview = (
+            preview
+            .replace([np.inf, -np.inf], np.nan)
+            .fillna(0)
+        )
 
         return jsonify({
 
             "source": source,
 
-            "rows": int(len(df)),
+            "rows": int(len(frame)),
 
             "stats": stats,
 
@@ -507,69 +591,57 @@ def analysis():
 
             "columns": list(stats.keys()),
 
-            "preview": (
-                df.head(8)
-                .round(2)
-                .to_dict(orient="records")
+            "preview": preview.round(2).to_dict(
+                orient="records"
             )
 
-        })
+        }), 200
 
+    except FileNotFoundError as exc:
 
-    except Exception:
+        logger.exception("Bundled dataset was not found")
 
-        app.logger.exception(
-            "CSV analysis failed"
+        return json_error(str(exc), 500)
+
+    except pd.errors.EmptyDataError:
+
+        return json_error(
+            "The uploaded CSV file is empty.",
+            400
         )
 
-        return jsonify({
-            "error": (
-                "Could not analyse this file. "
-                "Check the CSV format and column names."
-            )
-        }), 400
+    except pd.errors.ParserError:
+
+        return json_error(
+            "The CSV file could not be read. "
+            "Please check its format.",
+            400
+        )
+
+    except Exception as exc:
+
+        logger.exception(
+            "Data analysis failed: %s",
+            exc
+        )
+
+        return json_error(
+            "Could not analyse this file. "
+            "Please check the CSV and try again.",
+            400
+        )
 
 
-# --------------------------------------------------
-# MACHINE LEARNING API
-# --------------------------------------------------
+# ============================================================
+# 7. MACHINE LEARNING MODELS
+# ============================================================
 
 @app.route("/api/models", methods=["GET"])
 def models():
 
     try:
 
-        df = normalize_dataset(load_dataset())
-
-        required = [
-            "temperature",
-            "humidity",
-            "rainfall",
-            "wind_speed",
-            "month"
-        ]
-
-        missing = [
-            column for column in required
-            if column not in df.columns
-        ]
-
-        if missing:
-
-            return jsonify({
-                "error": (
-                    "Machine learning dataset is missing columns: "
-                    + ", ".join(missing)
-                )
-            }), 400
-
-
-        # PRESSURE IS OPTIONAL FOR ANALYSIS.
-        # USE A DEFAULT VALUE IF THE DATASET DOES NOT CONTAIN IT.
-
-        if "pressure" not in df.columns:
-            df["pressure"] = 1013.25
-
+        frame = load_dataset()
 
         features = [
             "humidity",
@@ -579,59 +651,76 @@ def models():
             "month"
         ]
 
-        model_columns = features + [
-            "temperature"
+        target_columns = features + ["temperature"]
+
+        missing = [
+            column
+            for column in target_columns
+            if column not in frame.columns
         ]
 
-        for column in model_columns:
+        if missing:
+            return json_error(
+                "The bundled sample dataset is missing columns: "
+                + ", ".join(missing),
+                500
+            )
 
-            df[column] = pd.to_numeric(
-                df[column],
+        for column in target_columns:
+            frame[column] = pd.to_numeric(
+                frame[column],
                 errors="coerce"
             )
 
-        df = df.dropna(subset=model_columns)
+        frame = frame.replace(
+            [np.inf, -np.inf],
+            np.nan
+        )
 
-        if len(df) < 8:
+        frame = frame.dropna(
+            subset=target_columns
+        )
 
-            return jsonify({
-                "error": (
-                    "At least 8 valid dataset rows are required "
-                    "for the demonstration models."
-                )
-            }), 400
+        if len(frame) < 12:
+            return json_error(
+                "At least 12 valid sample rows are needed "
+                "to train the models.",
+                500
+            )
 
+        X = frame[features]
 
-        X = df[features]
+        temperature_target = frame["temperature"]
 
-        temperature_target = df["temperature"]
+        rainfall_target = frame["rainfall"]
 
-        rainfall_target = df["rainfall"]
+        # Create weather-temperature categories.
 
-        temperature_class = pd.cut(
-            temperature_target,
-            bins=[-100, 18, 28, 100],
-            labels=["Cool", "Mild", "Warm"],
-            include_lowest=True
-        ).astype(str)
+        temperature_classes = np.select(
+            [
+                temperature_target < 18,
+                temperature_target < 28
+            ],
+            [
+                "Cool",
+                "Mild"
+            ],
+            default="Warm"
+        )
 
+        class_target = pd.Series(
+            temperature_classes,
+            index=frame.index
+        )
 
-        # TRAIN AND TEST DATA
+        # MODEL 1: Linear Regression
 
-        (
-            X_train,
-            X_test,
-            temp_train,
-            temp_test
-        ) = train_test_split(
+        X_train, X_test, temp_train, temp_test = train_test_split(
             X,
             temperature_target,
             test_size=0.25,
             random_state=42
         )
-
-
-        # MODEL 1: LINEAR REGRESSION
 
         linear_model = LinearRegression()
 
@@ -640,50 +729,15 @@ def models():
             temp_train
         )
 
-        temperature_predictions = (
-            linear_model.predict(X_test)
+        temperature_predictions = linear_model.predict(
+            X_test
         )
 
-        linear_prediction = float(
-            linear_model.predict(X.iloc[[-1]])[0]
-        )
+        # MODEL 2: Decision Tree Classifier
 
-        linear_metrics = {
-
-            "MAE": round(
-                float(mean_absolute_error(
-                    temp_test,
-                    temperature_predictions
-                )), 2
-            ),
-
-            "RMSE": round(
-                math.sqrt(mean_squared_error(
-                    temp_test,
-                    temperature_predictions
-                )), 2
-            ),
-
-            "R²": round(
-                float(r2_score(
-                    temp_test,
-                    temperature_predictions
-                )), 2
-            )
-
-        }
-
-
-        # MODEL 2: DECISION TREE CLASSIFIER
-
-        (
-            Xc_train,
-            Xc_test,
-            class_train,
-            class_test
-        ) = train_test_split(
+        Xc_train, Xc_test, class_train, class_test = train_test_split(
             X,
-            temperature_class,
+            class_target,
             test_size=0.25,
             random_state=42
         )
@@ -702,57 +756,9 @@ def models():
             Xc_test
         )
 
-        class_prediction = str(
-            tree_model.predict(X.iloc[[-1]])[0]
-        )
+        # MODEL 3: Random Forest Regressor
 
-        tree_metrics = {
-
-            "Accuracy": round(
-                float(accuracy_score(
-                    class_test,
-                    class_predictions
-                )), 2
-            ),
-
-            "Precision": round(
-                float(precision_score(
-                    class_test,
-                    class_predictions,
-                    average="weighted",
-                    zero_division=0
-                )), 2
-            ),
-
-            "Recall": round(
-                float(recall_score(
-                    class_test,
-                    class_predictions,
-                    average="weighted",
-                    zero_division=0
-                )), 2
-            ),
-
-            "F1-score": round(
-                float(f1_score(
-                    class_test,
-                    class_predictions,
-                    average="weighted",
-                    zero_division=0
-                )), 2
-            )
-
-        }
-
-
-        # MODEL 3: RANDOM FOREST REGRESSOR
-
-        (
-            Xr_train,
-            Xr_test,
-            rain_train,
-            rain_test
-        ) = train_test_split(
+        Xr_train, Xr_test, rain_train, rain_test = train_test_split(
             X,
             rainfall_target,
             test_size=0.25,
@@ -761,7 +767,8 @@ def models():
 
         forest_model = RandomForestRegressor(
             n_estimators=100,
-            random_state=42
+            random_state=42,
+            n_jobs=1
         )
 
         forest_model.fit(
@@ -774,109 +781,255 @@ def models():
             forest_model.predict(Xr_test)
         )
 
-        rainfall_prediction = float(
-            max(
-                0,
-                forest_model.predict(X.iloc[[-1]])[0]
+        # Calculate evaluation metrics.
+
+        temperature_rmse = math.sqrt(
+            mean_squared_error(
+                temp_test,
+                temperature_predictions
             )
         )
 
-        forest_metrics = {
-
-            "MAE": round(
-                float(mean_absolute_error(
-                    rain_test,
-                    rainfall_predictions
-                )), 2
-            ),
-
-            "RMSE": round(
-                math.sqrt(mean_squared_error(
-                    rain_test,
-                    rainfall_predictions
-                )), 2
-            ),
-
-            "R²": round(
-                float(r2_score(
-                    rain_test,
-                    rainfall_predictions
-                )), 2
+        rainfall_rmse = math.sqrt(
+            mean_squared_error(
+                rain_test,
+                rainfall_predictions
             )
+        )
 
-        }
+        temperature_r2 = (
+            r2_score(temp_test, temperature_predictions)
+            if len(temp_test) > 1
+            else 0
+        )
 
+        rainfall_r2 = (
+            r2_score(rain_test, rainfall_predictions)
+            if len(rain_test) > 1
+            else 0
+        )
 
-        # SEND MODEL RESULTS TO FRONTEND
+        # Use the latest available sample row for demonstration.
+
+        latest_row = X.iloc[[-1]]
+
+        predicted_temperature = float(
+            linear_model.predict(latest_row)[0]
+        )
+
+        predicted_rainfall = max(
+            0.0,
+            float(forest_model.predict(latest_row)[0])
+        )
 
         return jsonify({
 
             "training_source": (
-                "Bundled sample dataset (SIMULATED)"
+                "Bundled simulated teaching dataset"
             ),
 
-            "rows": int(len(df)),
+            "rows": int(len(frame)),
 
             "models": [
 
                 {
                     "name": "Linear Regression",
-                    "task": "Temperature Prediction",
-                    "prediction": round(
-                        linear_prediction, 2
+
+                    "task": (
+                        "Experimental temperature prediction"
                     ),
-                    "metrics": linear_metrics
+
+                    "prediction": (
+                        f"{predicted_temperature:.1f} °C"
+                    ),
+
+                    "metrics": {
+
+                        "MAE": finite_metric(
+                            mean_absolute_error(
+                                temp_test,
+                                temperature_predictions
+                            )
+                        ),
+
+                        "RMSE": finite_metric(
+                            temperature_rmse
+                        ),
+
+                        "R²": finite_metric(
+                            temperature_r2,
+                            3
+                        )
+                    }
                 },
 
                 {
-                    "name": "Decision Tree Classifier",
-                    "task": "Temperature Classification",
-                    "prediction": class_prediction,
-                    "metrics": tree_metrics
+                    "name": "Decision Tree",
+
+                    "task": (
+                        "Weather-temperature class demonstration"
+                    ),
+
+                    "prediction": str(
+                        tree_model.predict(latest_row)[0]
+                    ),
+
+                    "metrics": {
+
+                        "Accuracy": finite_metric(
+                            accuracy_score(
+                                class_test,
+                                class_predictions
+                            ),
+                            3
+                        ),
+
+                        "Precision": finite_metric(
+                            precision_score(
+                                class_test,
+                                class_predictions,
+                                average="weighted",
+                                zero_division=0
+                            ),
+                            3
+                        ),
+
+                        "Recall": finite_metric(
+                            recall_score(
+                                class_test,
+                                class_predictions,
+                                average="weighted",
+                                zero_division=0
+                            ),
+                            3
+                        ),
+
+                        "F1-score": finite_metric(
+                            f1_score(
+                                class_test,
+                                class_predictions,
+                                average="weighted",
+                                zero_division=0
+                            ),
+                            3
+                        )
+                    }
                 },
 
                 {
-                    "name": "Random Forest Regressor",
-                    "task": "Rainfall Prediction",
-                    "prediction": round(
-                        rainfall_prediction, 2
+                    "name": "Random Forest",
+
+                    "task": (
+                        "Experimental rainfall prediction"
                     ),
-                    "metrics": forest_metrics
+
+                    "prediction": (
+                        f"{predicted_rainfall:.2f} mm"
+                    ),
+
+                    "metrics": {
+
+                        "MAE": finite_metric(
+                            mean_absolute_error(
+                                rain_test,
+                                rainfall_predictions
+                            )
+                        ),
+
+                        "RMSE": finite_metric(
+                            rainfall_rmse
+                        ),
+
+                        "R²": finite_metric(
+                            rainfall_r2,
+                            3
+                        )
+                    }
                 }
 
             ],
 
             "note": (
-                "These are experimental educational models "
-                "trained on the bundled sample dataset. "
-                "Their predictions are not official weather forecasts."
+                "Metrics are hold-out results on simulated "
+                "teaching data, not evidence of real-world "
+                "forecast accuracy."
             )
 
-        })
+        }), 200
 
+    except FileNotFoundError as exc:
+
+        logger.exception("Bundled dataset was not found")
+
+        return json_error(str(exc), 500)
 
     except Exception:
 
-        app.logger.exception(
-            "Machine learning model training failed"
+        logger.exception("Model training failed")
+
+        return json_error(
+            "Model training failed. Check the bundled sample "
+            "dataset and try again.",
+            500
         )
 
-        return jsonify({
-            "error": (
-                "Model training failed. "
-                "Check the dataset and Render logs."
-            )
-        }), 500
+
+# ============================================================
+# 8. API ERROR HANDLERS
+# ============================================================
+
+@app.errorhandler(404)
+def not_found(error):
+
+    if request.path.startswith("/api/"):
+        return json_error(
+            "API endpoint not found.",
+            404
+        )
+
+    return error
 
 
-# --------------------------------------------------
-# RUN APPLICATION
-# --------------------------------------------------
+@app.errorhandler(413)
+def request_too_large(error):
+
+    if request.path.startswith("/api/"):
+        return json_error(
+            "Uploaded file is too large. Maximum size is 10 MB.",
+            413
+        )
+
+    return "File too large", 413
+
+
+@app.errorhandler(500)
+def internal_server_error(error):
+
+    logger.exception(
+        "Unhandled Flask server error: %s",
+        error
+    )
+
+    if request.path.startswith("/api/"):
+        return json_error(
+            "An internal server error occurred. "
+            "Please try again later.",
+            500
+        )
+
+    return "Internal server error", 500
+
+
+# ============================================================
+# 9. LOCAL DEVELOPMENT
+# ============================================================
 
 if __name__ == "__main__":
 
+    port = int(os.environ.get("PORT", "5000"))
+
     app.run(
         host="0.0.0.0",
-        port=5000,
+        port=port,
         debug=False
     )
