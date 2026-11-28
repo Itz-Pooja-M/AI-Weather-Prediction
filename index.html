@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Weather Intelligence | AI Prediction System</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="brand-icon">◉</span><div>WEATHER<span>INTELLIGENCE</span></div></div>
+  <div class="top-status"><i></i> LIVE DATA PLATFORM</div>
+</header>
+<main class="container">
+  <section class="hero">
+    <div><div class="eyebrow">AI-POWERED WEATHER ANALYTICS</div><h1>Understand the weather.<br><em>Anticipate what's next.</em></h1>
+    <p>Forecasting · Pattern recognition · Data analysis · Machine learning</p></div>
+    <div class="hero-orb">☁<small>AI</small></div>
+  </section>
+
+  <section class="search-panel">
+    <div><label for="cityInput">LOCATION SEARCH</label><div class="searchline"><span>⌖</span><input id="cityInput" value="Bengaluru" placeholder="Enter a city, e.g. Bengaluru"><button id="searchBtn">Get weather →</button></div></div>
+    <div class="source-tag">SOURCE <b>Open-Meteo API</b></div>
+  </section>
+  <div id="weatherMessage" class="message">Search for a city to load live weather information.</div>
+
+  <section class="section-heading"><div><div class="eyebrow">01 / WEATHER FORECASTING</div><h2>Current conditions</h2></div><span id="placeName" class="place-name">—</span></section>
+  <section class="metrics-grid">
+    <article class="metric-card main-temp"><div class="metric-label">TEMPERATURE</div><div class="metric-value" id="temperature">—<small>°C</small></div><div class="metric-sub" id="weatherCode">Waiting for location</div></article>
+    <article class="metric-card"><div class="metric-label">HUMIDITY</div><div class="metric-value" id="humidity">—<small>%</small></div><div class="metric-sub">Relative humidity</div></article>
+    <article class="metric-card"><div class="metric-label">WIND SPEED</div><div class="metric-value" id="wind">—<small>km/h</small></div><div class="metric-sub">At current location</div></article>
+    <article class="metric-card"><div class="metric-label">PRESSURE</div><div class="metric-value" id="pressure">—<small>hPa</small></div><div class="metric-sub">Surface pressure</div></article>
+  </section>
+
+  <section class="section-heading"><div><div class="eyebrow">7-DAY OUTLOOK</div><h2>Forecast timeline</h2></div><span class="muted">Live API forecast</span></section>
+  <section class="panel forecast-panel"><div id="forecastGrid" class="forecast-grid"><div class="empty">Forecast will appear after a city search.</div></div></section>
+
+  <section class="two-col">
+    <div><section class="section-heading"><div><div class="eyebrow">WEATHER MONITORING</div><h2>Weather alerts</h2></div></section><div id="alerts" class="panel alert-list"><div class="empty">Alerts will appear here.</div></div></div>
+    <div><section class="section-heading"><div><div class="eyebrow">ANALYTICAL SIGNALS</div><h2>Pattern recognition</h2></div></section><div class="panel"><p class="panel-desc">Statistical signals from the sample or uploaded historical dataset.</p><div id="patterns" class="pattern-list"><div class="empty">Run data analysis to identify patterns.</div></div></div></div>
+  </section>
+
+  <section class="section-heading"><div><div class="eyebrow">02 / DATA ANALYSIS</div><h2>Explore weather data</h2></div><span class="muted">Pandas · NumPy</span></section>
+  <section class="panel">
+    <div class="panel-top"><div><h3>Dataset analysis</h3><p class="panel-desc">Use the bundled sample or upload a CSV with temperature, humidity, rainfall and wind_speed columns. Pressure is optional.</p></div><button class="secondary-btn" id="sampleBtn">Analyse sample data</button></div>
+    <div class="upload-row"><input type="file" id="csvFile" accept=".csv"><button id="uploadBtn">Upload & analyse</button><span id="analysisSource" class="muted"></span></div>
+    <div id="analysisMessage" class="message small">No dataset analysed yet.</div>
+    <div id="statsGrid" class="stats-grid"></div>
+    <div class="chart-grid"><div class="chart-box"><h3>Parameter averages</h3><canvas id="statsChart"></canvas></div><div class="chart-box"><h3>Correlation overview</h3><div id="correlation" class="correlation"></div></div></div>
+  </section>
+
+  <section class="section-heading"><div><div class="eyebrow">03 / EXPERIMENTAL MODEL LAYER</div><h2>Machine learning predictions</h2></div><span class="muted">Scikit-learn</span></section>
+  <section class="model-intro"><span>MODEL LAB</span><p>Models are trained on a bundled simulated teaching dataset. Their outputs demonstrate the ML workflow and are not official weather forecasts.</p><button id="trainBtn">Train & compare models →</button></section>
+  <div id="modelsGrid" class="models-grid"><div class="panel empty">Run the model lab to view predictions and evaluation metrics.</div></div>
+  <div class="footer-note">Prototype notice: experimental pattern indicators are not official cyclone, storm or disaster warnings. Always follow your national meteorological authority.</div>
+</main>
+<script src="{{ url_for('static', filename='script.js') }}"></script>
+</body></html>
