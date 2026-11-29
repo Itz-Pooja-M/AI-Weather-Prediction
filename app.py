@@ -217,7 +217,11 @@ def weather():
             "https://api.weatherapi.com/v1/forecast.json",
             params={
                 "key": api_key,
-                "q": city,
+                "q": f"{city}, India" if city.casefold() in {
+    "delhi", "new delhi", "mumbai", "bengaluru",
+    "bangalore", "chennai", "hyderabad", "kolkata",
+    "pune", "jaipur", "lucknow", "ahmedabad"
+} else city,
                 "days": 3,
                 "aqi": "no",
                 "alerts": "no",
